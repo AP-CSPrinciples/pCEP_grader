@@ -414,6 +414,7 @@ details.test>summary{cursor:pointer;font-weight:600}
         <button class="btn" id="pdfSummary" type="button" disabled>Class summary PDF</button>
         <button class="btn" id="pdfAll" type="button" disabled>Download student PDFs</button>
         <button class="btn" id="exportCsv" type="button" disabled>Export CSV</button>
+        <button class="btn" id="canvasBtn" type="button" disabled title="Make a grades file to import into the Canvas gradebook">Canvas export</button>
         <button class="btn" id="emailBtn" type="button" disabled title="Email each student their PDF report">Email students</button>
       </div>
     </div>
@@ -463,6 +464,37 @@ details.test>summary{cursor:pointer;font-weight:600}
     <div class="em-foot">
       <span id="emailCount" class="hint"></span>
       <span class="row"><button id="emailStop" class="btn" type="button" hidden>Stop</button><button id="emailSend" class="btn primary" type="button" disabled>Send</button></span>
+    </div>
+  </div>
+</dialog>
+<dialog id="canvasDialog" class="email-dialog" aria-labelledby="canvasTitle">
+  <div class="em-wrap">
+    <div class="em-head">
+      <h2 id="canvasTitle">Canvas export</h2>
+      <button id="canvasClose" class="btn quiet" type="button" aria-label="Close">✕</button>
+    </div>
+    <div class="em-body">
+      <div class="em-grid">
+        <label class="cf"><span>Canvas assignment</span><select id="cvAssign"></select></label>
+        <label class="cf" id="cvNewWrap" hidden><span>New assignment name</span><input id="cvNewName" type="text" placeholder="e.g. Pig Latin" autocomplete="off"></label>
+        <label class="cf"><span>Points possible in Canvas</span><input id="cvPoints" type="number" min="0.5" step="0.5" value="5"></label>
+      </div>
+      <div class="em-checks">
+        <label class="check"><input id="cvZero" type="checkbox"> Enter 0 for students who turned in no <code>.py</code> file</label>
+      </div>
+      <p id="cvInfo" class="hint" style="margin:0"></p>
+      <div class="em-table">
+        <table>
+          <thead><tr><th>Student</th><th>Per</th><th>Score</th><th>To Canvas</th><th>Notes</th></tr></thead>
+          <tbody id="cvBody"></tbody>
+        </table>
+      </div>
+      <p class="hint" style="margin:0"><strong>To import:</strong> in Canvas, open <strong>Grades</strong>, choose <strong>Import</strong>, pick the downloaded file, then review the changes Canvas lists and click <strong>Save</strong>. Students left out of the file keep the grade they already have. Canvas asks before it overwrites a grade that's already entered.</p>
+      <p id="cvNote" class="em-note" role="status"></p>
+    </div>
+    <div class="em-foot">
+      <span id="cvCount" class="hint"></span>
+      <button id="cvDownload" class="btn primary" type="button" disabled>Download Canvas file</button>
     </div>
   </div>
 </dialog>
@@ -1056,6 +1088,30 @@ const ROSTER_KEY = "pep8-checker-roster-v1";
 let roster = (() => { try { return JSON.parse(localStorage.getItem(ROSTER_KEY) || "{}"); } catch (e) { return {}; } })();
 function saveRoster() { try { localStorage.setItem(ROSTER_KEY, JSON.stringify(roster)); } catch (e) { /* ignore */ } }
 
+/* Each imported gradebook remembers its students and assignment columns ("Pig Latin (123456)"),
+   so the Canvas export can fill in the right column, one file per Canvas course. */
+const BOOKS_KEY = "pep8-checker-canvas-books-v1";
+let canvasBooks = (() => { try { return JSON.parse(localStorage.getItem(BOOKS_KEY) || "[]"); } catch (e) { return []; } })();
+function saveBooks() { try { localStorage.setItem(BOOKS_KEY, JSON.stringify(canvasBooks)); } catch (e) { /* ignore */ } }
+function rememberGradebook(rows, ids, sections) {
+  const head = rows[0].map((h) => String(h || "").trim());
+  const ppRow = rows.find((r) => r.some((c) => /^points possible$/i.test(String(c || "").trim())));
+  const assignments = [];
+  head.forEach((h, i) => {
+    const m = h.match(/^(.*\S)\s*\((\d+)\)$/);
+    if (!m) return;
+    const pts = ppRow ? parseFloat(ppRow[i]) : NaN;
+    assignments.push({ name: m[1], header: h, points: Number.isFinite(pts) ? pts : null });
+  });
+  const label = [...sections].sort().join(", ") || `Gradebook ${canvasBooks.length + 1}`;
+  const book = { label, ids, assignments };
+  // Re-importing the same course replaces it; a student belongs to one gradebook.
+  const idSet = new Set(ids);
+  canvasBooks = canvasBooks.filter((b) => b.label !== label && !b.ids.some((x) => idSet.has(x)));
+  canvasBooks.push(book);
+  saveBooks();
+}
+
 function parseCsv(text) {
   const rows = [];
   let row = [], field = "", q = false;
@@ -1104,7 +1160,10 @@ function importRoster(text) {
   const emailCol = head.findIndex((h) => h === "email" || h === "email address" || h === "e-mail");
   const loginCol = head.findIndex((h) => h === EMAIL.idColumn.toLowerCase());
   if (idCol < 0 || (studentCol < 0 && (lastCol < 0 || firstCol < 0))) return -1;
+  const sisIdCol = head.findIndex((h) => h === "sis user id");
+  const sisLoginCol = head.findIndex((h) => h === "sis login id");
   let added = 0;
+  const bookIds = [], bookSections = new Set();
   for (const r of rows.slice(1)) {
     const id = (r[idCol] || "").trim();
     if (!/^\d+$/.test(id)) continue; // skips Canvas's "Points Possible" row
@@ -1121,9 +1180,19 @@ function importRoster(text) {
       const v = String(r[loginCol] || "").trim();
       email = v.includes("@") ? v : v ? `${v}@${EMAIL.domain}` : "";
     }
-    if (name) { roster[id] = { name, first: first.split(/\s+/)[0], email: email.toLowerCase(), period: sectionCol >= 0 ? periodFrom(r[sectionCol]) : "" }; added++; }
+    if (name) {
+      const section = sectionCol >= 0 ? String(r[sectionCol] || "").trim() : "";
+      roster[id] = {
+        name, first: first.split(/\s+/)[0], email: email.toLowerCase(), period: section ? periodFrom(section) : "",
+        // kept for the Canvas grade import file
+        canvasName: studentCol >= 0 ? String(r[studentCol] || "").trim() : "", section,
+        sisId: sisIdCol >= 0 ? String(r[sisIdCol] || "").trim() : "", sisLogin: sisLoginCol >= 0 ? String(r[sisLoginCol] || "").trim() : ""
+      };
+      added++; bookIds.push(id); if (section) bookSections.add(section);
+    }
   }
   saveRoster();
+  if (bookIds.length) rememberGradebook(rows, bookIds, bookSections);
   return added;
 }
 
@@ -1636,6 +1705,7 @@ function render() {
     $("stats").textContent = others.length ? `No .py files found. Skipped ${others.length} other file${others.length === 1 ? "" : "s"}.` : "No files checked yet.";
     $("exportCsv").disabled = true;
     $("emailBtn").disabled = true;
+    $("canvasBtn").disabled = true;
     $("pdfAll").disabled = true;
     $("pdfSummary").disabled = true;
     $("detail").hidden = true;
@@ -1722,10 +1792,12 @@ function render() {
   }
   $("exportCsv").disabled = !scored.length && !missing.length;
   $("emailBtn").disabled = !scored.length;
+  $("canvasBtn").disabled = !scored.length && !missing.length;
   $("pdfAll").disabled = !scored.length || pdfBusy;
   $("pdfSummary").disabled = !scored.length && !missing.length;
   if (selectedId != null) renderDetail(false);
   if (typeof emailRefresh === "function") emailRefresh();
+  if (typeof canvasRefresh === "function") canvasRefresh();
 }
 
 let lastDetailSig = "";
@@ -2164,7 +2236,7 @@ function bindEvents() {
   });
   $("clearRoster").addEventListener("click", () => {
     if (!confirm("Remove the saved class roster? Names will go back to how Canvas squashes them.")) return;
-    roster = {}; saveRoster(); applyRoster();
+    roster = {}; saveRoster(); canvasBooks = []; saveBooks(); applyRoster();
   });
   updateRosterStatus();
   $("periodFilter").addEventListener("change", () => { periodFilter = $("periodFilter").value; render(); });
@@ -3688,7 +3760,181 @@ renderEditor();
 bindSettings();
 bindEvents();
 bindEditor();
+/* =====================  CANVAS EXPORT  ===================== */
+// Builds a file for Canvas: Grades > Import. Canvas matches rows by the ID column and
+// fills the assignment column named "Name (assignment id)". A new name makes a new assignment.
+const CANVAS_PREFS_KEY = "pep8-checker-canvas-prefs-v1";
+let canvasPrefs = (() => { try { return JSON.parse(localStorage.getItem(CANVAS_PREFS_KEY) || "{}"); } catch (e) { return {}; } })();
+function saveCanvasPrefs() { try { localStorage.setItem(CANVAS_PREFS_KEY, JSON.stringify(canvasPrefs)); } catch (e) { /* ignore */ } }
+const NEW_ASSIGN = "__new";
+
+function canvasAssignmentNames() {
+  const names = new Map();
+  for (const b of canvasBooks) for (const a of b.assignments) if (!names.has(a.name.toLowerCase())) names.set(a.name.toLowerCase(), a.name);
+  return [...names.values()];
+}
+function canvasPointsFor(name) {
+  for (const b of canvasBooks) for (const a of b.assignments) if (a.name.toLowerCase() === name.toLowerCase() && a.points) return a.points;
+  return null;
+}
+function canvasBookFor(id) { return canvasBooks.find((b) => b.ids.includes(id)) || null; }
+function canvasChosen() {
+  const v = $("cvAssign").value;
+  return v === NEW_ASSIGN ? { isNew: true, name: $("cvNewName").value.trim() } : { isNew: false, name: v };
+}
+
+// One row per Canvas student: {id, student, period, final, pts, note, skip}
+function canvasRows() {
+  const points = Math.max(0, Number($("cvPoints").value) || 0);
+  const toPts = (n) => Math.round((n / 5) * points * 100) / 100;
+  const byId = new Map();
+  const rows = [];
+  for (const r of entries().filter(inPeriod)) {
+    const s = score(r);
+    const row = { id: r.canvasId, student: r.student, period: r.period || "", final: null, pts: "", note: "", skip: false };
+    if (!r.canvasId) { row.skip = true; row.note = "No Canvas ID (not from a Canvas zip)"; rows.push(row); continue; }
+    if (!s) { row.skip = true; row.note = "Still checking"; }
+    else if (s.run && s.run.pending) { row.skip = true; row.note = "Program still running"; }
+    else { row.final = s.final; row.pts = toPts(s.final); if (s.overridden) row.note = "Your adjusted score"; }
+    const prev = byId.get(r.canvasId);
+    if (prev) { // separate files for one student (grading not grouped): keep the highest
+      prev.count = (prev.count || 1) + 1;
+      if (!row.skip && (prev.skip || row.final > prev.final)) Object.assign(prev, row, { count: prev.count });
+      if (!prev.skip) prev.note = `Highest of ${prev.count} files`;
+      continue;
+    }
+    byId.set(r.canvasId, row); rows.push(row);
+  }
+  for (const m of missingPython().filter(inPeriod)) {
+    if (!m.canvasId || byId.has(m.canvasId)) continue;
+    const zero = $("cvZero").checked;
+    const row = { id: m.canvasId, student: m.student, period: m.period || "", final: null, pts: zero ? 0 : "", note: zero ? "No .py file: 0" : "No .py file: left blank", skip: !zero };
+    byId.set(m.canvasId, row); rows.push(row);
+  }
+  const ch = canvasChosen();
+  if (canvasBooks.length && !ch.isNew) {
+    for (const row of rows) if (!row.skip && row.id) {
+      const b = canvasBookFor(row.id);
+      if (!b) { row.skip = true; row.note = "Not in a loaded Canvas gradebook"; }
+      else if (!b.assignments.some((a) => a.name.toLowerCase() === ch.name.toLowerCase())) { row.skip = true; row.note = `No “${ch.name}” column in ${b.label}`; }
+    }
+  }
+  return rows.sort((a, b) => periodNum(a.period) - periodNum(b.period) || a.student.localeCompare(b.student));
+}
+
+function canvasRender() {
+  const ch = canvasChosen();
+  $("cvNewWrap").hidden = !ch.isNew;
+  const rows = canvasRows();
+  const ready = rows.filter((r) => !r.skip);
+  $("cvBody").innerHTML = rows.length ? rows.map((r) => `<tr>
+      <td>${esc(r.student)}</td><td>${esc(shortPeriod(r.period))}</td>
+      <td>${r.final != null ? mark(Math.max(1, Math.min(5, r.final))) : "—"}</td>
+      <td class="num">${r.skip ? "—" : esc(String(r.pts))}</td>
+      <td>${r.skip ? `<span class="em-warn">${esc(r.note)}</span>` : esc(r.note)}</td></tr>`).join("")
+    : `<tr><td colspan="5" class="empty">No students to export${periodFilter ? " in this period" : ""}.</td></tr>`;
+  const files = canvasFilePlan(rows).length;
+  $("cvCount").textContent = `${ready.length} grade${ready.length === 1 ? "" : "s"} ready` + (rows.length - ready.length ? `, ${rows.length - ready.length} left out` : "")
+    + (files > 1 ? ` · ${files} files (one per Canvas course)` : "");
+  $("cvDownload").textContent = files > 1 ? "Download Canvas files" : "Download Canvas file";
+  $("cvDownload").disabled = !ready.length || !ch.name || !(Number($("cvPoints").value) > 0);
+  const info = [];
+  if (periodFilter) info.push(`Only ${periodFilter === "__none" ? "students not on the roster" : esc(periodFilter)} (from the period filter).`);
+  if (!canvasBooks.length) info.push(Object.keys(roster).length
+    ? "Your saved roster was loaded before Canvas export existed. Use <strong>Add class roster</strong> again with a fresh gradebook export so the checker can see your Canvas assignments, or type a new assignment name."
+    : "No Canvas gradebook loaded. Use <strong>Add class roster</strong> with Grades > Export > Export Entire Gradebook to pick an existing assignment, or type a new assignment name.");
+  info.push(`Scores out of 5 are scaled to the points possible (a 4 on a ${Number($("cvPoints").value) || 0}-point assignment is ${Math.round(4 / 5 * (Number($("cvPoints").value) || 0) * 100) / 100}).`);
+  $("cvInfo").innerHTML = info.join(" ");
+}
+
+// Groups the ready rows by Canvas course: [{book, header, rows}]
+function canvasFilePlan(rows) {
+  const ch = canvasChosen();
+  if (!ch.name) return [];
+  const ready = rows.filter((r) => !r.skip);
+  if (!canvasBooks.length || ch.isNew) {
+    if (!canvasBooks.length) return ready.length ? [{ book: null, header: ch.name, rows: ready }] : [];
+    const plan = new Map();
+    for (const r of ready) {
+      const b = canvasBookFor(r.id);
+      const k = b ? b.label : "";
+      if (!plan.has(k)) plan.set(k, { book: b, header: ch.name, rows: [] });
+      plan.get(k).rows.push(r);
+    }
+    return [...plan.values()];
+  }
+  const plan = new Map();
+  for (const r of ready) {
+    const b = canvasBookFor(r.id);
+    const a = b.assignments.find((x) => x.name.toLowerCase() === ch.name.toLowerCase());
+    if (!plan.has(b.label)) plan.set(b.label, { book: b, header: a.header, rows: [] });
+    plan.get(b.label).rows.push(r);
+  }
+  return [...plan.values()];
+}
+
+function canvasDownload() {
+  const rows = canvasRows();
+  const plan = canvasFilePlan(rows);
+  const slug = (t) => String(t).replace(/\(\d+\)$/, "").replace(/[^\w\- ]+/g, "").trim().replace(/\s+/g, "-").toLowerCase() || "grades";
+  const d = new Date();
+  const date = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  plan.forEach((f, i) => {
+    const lines = [["Student", "ID", "SIS User ID", "SIS Login ID", "Section", f.header].map(csvCell).join(",")];
+    for (const r of f.rows) {
+      const e = rosterEntry(r.id) || {};
+      const name = e.canvasName || String(r.student).replace(/_/, ", ");
+      lines.push([name, r.id, e.sisId || "", e.sisLogin || "", e.section || "", r.pts].map(csvCell).join(","));
+    }
+    const part = plan.length > 1 ? "-" + slug(f.book ? f.book.label.split(", ").map(periodFrom).join(" ") : "other") : "";
+    const blob = new Blob([lines.join("\r\n") + "\r\n"], { type: "text/csv;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `canvas-import-${slug(f.header)}${part}-${date}.csv`;
+    setTimeout(() => { document.body.appendChild(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 1000); }, i * 400);
+  });
+  const n = plan.reduce((t, f) => t + f.rows.length, 0);
+  $("cvNote").textContent = `Downloaded ${plan.length} file${plan.length === 1 ? "" : "s"} with ${n} grade${n === 1 ? "" : "s"}. Next: Canvas > Grades > Import.`;
+}
+
+function canvasRefresh() {
+  const dlg = document.getElementById("canvasDialog");
+  if (dlg && dlg.open) canvasRender();
+}
+
+function canvasOpen() {
+  const names = canvasAssignmentNames();
+  const sel = $("cvAssign");
+  sel.innerHTML = names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`).join("") + `<option value="${NEW_ASSIGN}">New assignment…</option>`;
+  // Pick the assignment that matches the report title, else the last one used
+  const title = $("reportTitle").value.trim().toLowerCase();
+  const guess = (title && (names.find((n) => n.toLowerCase() === title) || names.find((n) => n.toLowerCase().includes(title) || title.includes(n.toLowerCase()))))
+    || names.find((n) => n === canvasPrefs.last);
+  sel.value = guess || NEW_ASSIGN;
+  if (sel.value === NEW_ASSIGN && !$("cvNewName").value) $("cvNewName").value = $("reportTitle").value.trim();
+  $("cvPoints").value = (guess && canvasPointsFor(guess)) || canvasPrefs.points || 5;
+  $("cvZero").checked = !!canvasPrefs.zero;
+  $("cvNote").textContent = "";
+  canvasRender();
+  $("canvasDialog").showModal();
+}
+
+function bindCanvas() {
+  $("canvasBtn").addEventListener("click", canvasOpen);
+  $("canvasClose").addEventListener("click", () => $("canvasDialog").close());
+  $("cvAssign").addEventListener("change", () => {
+    const v = $("cvAssign").value;
+    if (v !== NEW_ASSIGN) { canvasPrefs.last = v; const p = canvasPointsFor(v); if (p) $("cvPoints").value = p; saveCanvasPrefs(); }
+    canvasRender();
+  });
+  $("cvNewName").addEventListener("input", canvasRender);
+  $("cvPoints").addEventListener("input", () => { canvasPrefs.points = Number($("cvPoints").value) || 5; saveCanvasPrefs(); canvasRender(); });
+  $("cvZero").addEventListener("change", () => { canvasPrefs.zero = $("cvZero").checked; saveCanvasPrefs(); canvasRender(); });
+  $("cvDownload").addEventListener("click", canvasDownload);
+}
+
 bindEmail();
+bindCanvas();
 render();
 if (typeof loadPyodide === "function") initPython();
 else {
